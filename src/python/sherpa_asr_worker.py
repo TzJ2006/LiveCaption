@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / ".build" / "pydeps"))
 import numpy as np
 import sherpa_onnx
 
-from audio_level import PauseTracker, is_silent
+from audio_level import SILENCE_DB, PauseTracker, is_silent
 
 TARGET_RATE = 16000
 
@@ -114,6 +114,12 @@ def main() -> int:
     parser.add_argument("--chunk-seconds", type=float, default=3.0,
                         help="longest clip per call for offline models (a pause cuts it earlier); "
                              "streaming models ignore it")
+    parser.add_argument("--pause-seconds", type=float, default=0.3,
+                        help="trailing quiet that ends a clip of >= 1 s early; 0 = fixed chunks only "
+                             "(offline models only)")
+    parser.add_argument("--silence-db", type=float, default=SILENCE_DB,
+                        help="clips with no 100 ms window this loud are skipped, not recognized; "
+                             "-100 recognizes everything (offline models only)")
     parser.add_argument("--hotwords-file", default="", help="one phrase per line; transducers only")
     parser.add_argument("--hotwords-score", type=float, default=2.0)
     parser.add_argument("--modeling-unit", default="cjkchar+bpe")
@@ -138,7 +144,8 @@ def main() -> int:
         if audio is None or audio.size == 0:
             return
         buffers[source] = np.zeros(0, dtype=np.float32)
-        if is_silent(audio, TARGET_RATE):  # nobody talking: skip the decode (offline path only)
+        # nobody talking: skip the decode (offline path only)
+        if is_silent(audio, TARGET_RATE, args.silence_db):
             skipped[0] += 1
             if skipped[0] == 1 or skipped[0] % 100 == 0:
                 print(f"skipped silent clip(s): {skipped[0]}", file=sys.stderr)
@@ -163,7 +170,11 @@ def main() -> int:
             buffers[source] = np.concatenate([buffers.get(source, np.zeros(0, dtype=np.float32)),
                                               samples])
             # --chunk-seconds is the cap; a pause after >= 1 s cuts the clip early (audio_level)
-            tracker = trackers.setdefault(source, PauseTracker(args.chunk_seconds))
+            tracker = trackers.get(source)
+            if tracker is None:
+                tracker = trackers[source] = PauseTracker(args.chunk_seconds,
+                                                          pause_seconds=args.pause_seconds,
+                                                          threshold=args.silence_db)
             if tracker.add(samples, TARGET_RATE):
                 tracker.reset()
                 decode_offline(source, True)

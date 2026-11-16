@@ -82,6 +82,8 @@ def self_check():
     block = np.concatenate([quiet] * 27 + [loud] * 3)
     assert not is_silent(block, rate) and is_silent(np.concatenate([quiet] * 30), rate)
     assert level_db(block) < -38 < peak_window_db(block, rate)
+    # the workers' --silence-db override: -100 recognizes even a -70 dBFS block
+    assert not is_silent(np.concatenate([quiet] * 30), rate, -100.0)
     # pause flush: needs min_seconds buffered AND pause_seconds of trailing quiet
     t = PauseTracker(max_seconds=3.0)
     assert not any(t.add(loud, rate) for _ in range(5))            # 0.5 s of speech

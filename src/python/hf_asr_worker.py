@@ -205,7 +205,7 @@ def main():
         if tracker.add(audio, sample_rate):
             flush(source)
 
-    for source in list(buffers):  # stdin closed: whatever is left is still speech
+    for source in list(buffers):  # stdin closed: flush the tail (flush() still skips it if silent)
         flush(source)
     return 0
 
