@@ -147,6 +147,11 @@ def start_capture(on_frame, stop: threading.Event, on_disconnect, on_status=None
                                  input_device_index=device["index"], frames_per_buffer=rate // 10)
                 try:
                     while not stop.is_set():
+                        # a silent loopback delivers nothing, so a blocking read would never come
+                        # back to see stop (and close the stream) -- same guard as win_host.py
+                        if stream.get_read_available() < rate // 10:
+                            stop.wait(0.02)
+                            continue
                         data = stream.read(rate // 10, exception_on_overflow=False)
                         frames = np.frombuffer(data, dtype=np.int16).reshape(-1, channels)
                         on_frame("sys", rate, (frames.mean(axis=1) / 32768.0).tolist())
