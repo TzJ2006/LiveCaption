@@ -27,6 +27,12 @@ if not os.environ.get("HF_HOME"):
     os.environ["HF_HOME"] = str(HF_CACHE)
     HF_CACHE.mkdir(parents=True, exist_ok=True)
 
+# ponytail: deliberately poisoned, do not "fix". transformers imports scikit-learn (and pandas
+# with it, ~1-2 s) only for assisted-generation confidence, which ASR never uses; a None entry
+# makes find_spec() report it missing, so every worker start and model hot-swap skips it.
+# Checked: qwen_asr and the librosa calls it makes import and run without it.
+sys.modules.setdefault("sklearn", None)
+
 import numpy as np
 
 
