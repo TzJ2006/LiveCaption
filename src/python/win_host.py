@@ -948,6 +948,9 @@ def self_test():
     assert FakeWorker.stdin.closed and len(FakeWorker.stdin.lines) == 1, FakeWorker.stdin.lines
     assert sent["source"] == "auto" and len(base64.b64decode(sent["pcmFloat32"])) == 1600 * 4
 
+    import audio_level  # the chunked workers' silence skip and pause flush
+    assert audio_level.self_check()
+
     # model dropdown: built-in backends first, then the HF ids, deduped and long names shortened
     assert split_models("a, b ,,c") == split_models(["a", " b", "", "c"]) == ["a", "b", "c"]
     assert choice_id("hf", "Qwen/Qwen3-ASR-0.6B") == "hf:Qwen/Qwen3-ASR-0.6B"

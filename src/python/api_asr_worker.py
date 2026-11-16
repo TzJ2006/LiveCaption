@@ -40,6 +40,8 @@ import wave
 
 import numpy as np
 
+from audio_level import is_silent
+
 PROJECT = pathlib.Path(__file__).resolve().parents[2]
 PROMPT = ("Transcribe this meeting audio verbatim. It mixes Mandarin Chinese and English, often "
           "within a single sentence -- keep each word in the language it was spoken in and do not "
@@ -162,12 +164,18 @@ def main():
     print(json.dumps({"status": "ready", "device": f"api {args.api_model}"}), flush=True)
 
     buffers, rates, state = {}, {}, {}
+    skipped = [0]
 
     def flush(source):
         audio = buffers.get(source)
         if audio is None or audio.size == 0:
             return
         buffers[source] = np.zeros(0, dtype=np.float32)
+        if is_silent(audio, rates[source]):  # a paid request for silence buys nothing
+            skipped[0] += 1
+            if skipped[0] == 1 or skipped[0] % 100 == 0:
+                print(f"skipped silent clip(s), no request sent: {skipped[0]}", file=sys.stderr)
+            return
         text = transcribe(base, key, args.api_model, audio, rates[source], args, state)
         if text:
             print(json.dumps({"source": source, "text": text, "final": True}, ensure_ascii=False),
