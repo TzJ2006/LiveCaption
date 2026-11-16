@@ -129,7 +129,11 @@ def start_capture(on_frame, stop: threading.Event, on_disconnect, on_status=None
             samples = [float(value) for value in indata[:, 0]]
             on_frame("mic", int(stream.samplerate), samples)
 
-        stream = sd.InputStream(callback=callback, dtype="float32", channels=1)
+        # 100 ms blocks, like the loopback: left unset, PortAudio picks ~10 ms ones and the bounded
+        # audio queue holds almost no audio before offer() starts dropping it
+        rate = int(sd.query_devices(kind="input")["default_samplerate"])
+        stream = sd.InputStream(callback=callback, dtype="float32", channels=1,
+                                samplerate=rate, blocksize=rate // 10)
         return stream
 
     def run_loopback():

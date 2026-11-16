@@ -27,7 +27,8 @@ class CaptionService:
         self.lock = threading.Lock()
         self._lifecycle = threading.RLock()
         self.subscribers: list[queue.Queue] = []
-        self.audio: queue.Queue = queue.Queue(maxsize=8)
+        # ~5 s of 100 ms frames, so a sherpa decode burst or GIL hiccup in asr-in drops nothing
+        self.audio: queue.Queue = queue.Queue(maxsize=50)
         self.stats = {"length": 0, "max": 0, "dropped": 0}
         self._stop = threading.Event()
         self._ready = threading.Event()
