@@ -308,6 +308,11 @@ class Recorder:
     def __init__(self, directory, run_id):
         os.makedirs(directory, exist_ok=True)
         self.directory, self.run_id, self.files, self.lock = directory, run_id, {}, threading.Lock()
+        self.transcripts = set()
+
+    def note_transcript(self, path):
+        with self.lock:
+            self.transcripts.add(os.path.abspath(path))
 
     def write(self, source, sample_rate, floats):
         with self.lock:
@@ -325,6 +330,11 @@ class Recorder:
         with self.lock:
             for f in self.files.values():
                 f.close()
+            manifest = os.path.join(self.directory, self.run_id + '.json')
+            temporary = manifest + '.tmp'
+            with open(temporary, 'w', encoding='utf-8') as stream:
+                json.dump({'run_id': self.run_id, 'closed': True, 'transcripts': sorted(self.transcripts)}, stream)
+            os.replace(temporary, manifest)
 
 
 class Overlay:
@@ -561,18 +571,134 @@ class Overlay:
             widget.yview_scroll(-event.delta // 120, "units")
 
 
-def capture_loop(pa, device, source, send, stop):
-    """Read one device until stop is set, pushing float32 mono frames to send()."""
+# ponytail: ~30 s of 100 ms frames. The chunked workers stop reading stdin for the whole of each
+# inference, and a Windows pipe holds less than one 8.6 KB frame line, so writing from the capture
+# thread used to stall stream.read() (WASAPI then drops audio silently) once per chunk.
+WRITE_QUEUE_FRAMES = 300
+
+
+def offer_frame(frames, item):
+    """Enqueue without blocking; when full, drop the OLDEST frame so captions stay current.
+
+    The Swift host refuses new bytes instead; either way a recognizer sees a gap once it is this
+    far behind, and dropping the old end keeps the caption latency bounded. True if it dropped.
+    """
+    dropped = False
+    for _ in range(3):
+        try:
+            frames.put_nowait(item)
+            return dropped
+        except queue.Full:
+            try:
+                frames.get_nowait()
+                dropped = True
+            except queue.Empty:
+                pass
+    return dropped
+
+
+def write_worker(worker, frames):
+    """One per worker generation: owns that worker's stdin, encodes and writes queued frames.
+
+    None (from stop_worker or read_worker) ends it and closes stdin here, so a close can never
+    land in the middle of a line. A failed write means the worker is gone; read_worker() reports
+    that, and this just stops.
+    """
+    while True:
+        item = frames.get()
+        if item is None:
+            break
+        source, rate, floats = item
+        line = json.dumps({"type": "audio", "source": source, "sampleRate": rate,
+                           "pcmFloat32": base64.b64encode(floats.tobytes()).decode()})
+        try:
+            worker.stdin.write(line + "\n")  # bufsize=1 text pipe: flushed per line
+        except (OSError, ValueError):
+            break
+    try:
+        worker.stdin.close()
+    except (OSError, ValueError):
+        pass
+
+
+def capture_loop(pa, device, source, send, done):
+    """Read one device until done is set or the device fails, pushing float32 mono frames to send()."""
     import pyaudiowpatch as pyaudio
     channels = int(device["maxInputChannels"])
     rate = int(device["defaultSampleRate"])
-    stream = pa.open(format=pyaudio.paInt16, channels=channels, rate=rate, input=True,
-                     input_device_index=device["index"], frames_per_buffer=rate // 10)
+    try:
+        stream = pa.open(format=pyaudio.paInt16, channels=channels, rate=rate, input=True,
+                         input_device_index=device["index"], frames_per_buffer=rate // 10)
+        while not done.is_set():
+            # a speaker loopback delivers nothing while the speaker is silent, so a blocking read
+            # would never come back to see done -- read only once a full block is waiting
+            if stream.get_read_available() < rate // 10:
+                time.sleep(0.02)
+                continue
+            data = stream.read(rate // 10, exception_on_overflow=False)
+            send(source, rate, downmix(data, channels))
+        stream.stop_stream()
+        stream.close()
+    except OSError as exc:  # device unplugged mid-run; capture() sees the thread end and reopens
+        print(f"warning: {RECORD_LABELS[source]} capture stopped ({exc})", file=sys.stderr)
+
+
+def open_devices(pa, source, send, done):
+    """One running capture thread per channel `source` asks for and the system can provide."""
+    wanted = []
+    # ponytail: missing device = warn and keep going with what's left
+    if source in ("mic", "auto"):
+        try:
+            wanted.append(("mic", pa.get_device_info_by_index(pa.get_default_input_device_info()["index"])))
+        except (OSError, LookupError) as exc:
+            print(f"warning: no microphone available, skipping mic ({exc})", file=sys.stderr)
+    if source in ("system", "auto"):
+        try:
+            wanted.append(("sys", pa.get_default_wasapi_loopback()))
+        except (OSError, LookupError) as exc:
+            print(f"warning: no speaker loopback available, skipping system audio ({exc})", file=sys.stderr)
+    threads = [threading.Thread(target=capture_loop, args=(pa, device, channel, send, done), daemon=True)
+               for channel, device in wanted]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def device_count():
+    """Live number of Windows audio endpoints; PortAudio's own list is frozen at PyAudio()."""
+    winmm = ctypes.windll.winmm
+    return winmm.waveInGetNumDevs() + winmm.waveOutGetNumDevs()
+
+
+def capture(source, send, stop):
+    """Keep the default mic and speaker loopback open while headphones come and go.
+
+    Connecting headphones adds endpoints (AirPods bring a hands-free mic and a new output) and
+    makes them the defaults, but PortAudio only enumerates devices when it initializes. So when
+    the endpoint count changes, or a stream dies with its device, close everything, re-initialize
+    and open the defaults again. Doing nothing is how the mic used to go silent for the rest of
+    the meeting, and how a mic plugged in after launch was never heard.
+    """
+    import pyaudiowpatch as pyaudio
+    # ponytail: watches the endpoint count, so switching the default between devices that are
+    # already plugged in is not picked up; an IMMNotificationClient via comtypes would catch that
     while not stop.is_set():
-        data = stream.read(rate // 10, exception_on_overflow=False)
-        send(source, rate, downmix(data, channels))
-    stream.stop_stream()
-    stream.close()
+        count, done = device_count(), threading.Event()
+        pa = pyaudio.PyAudio()
+        threads = open_devices(pa, source, send, done)
+        while not stop.wait(1.0) and device_count() == count and all(t.is_alive() for t in threads):
+            pass
+        done.set()
+        for t in threads:
+            t.join(timeout=1.0)
+        if stop.is_set():
+            return  # main() hard-exits; terminate() on live streams can deadlock (see its end)
+        if any(t.is_alive() for t in threads):
+            print("warning: a capture stream is stuck on a removed device; restart to pick up "
+                  "new devices", file=sys.stderr)
+            return
+        pa.terminate()
+        time.sleep(0.5)  # let Windows finish switching the default before it is read again
 
 
 def main():
@@ -586,9 +712,8 @@ def main():
     current = {"id": choice_id(args.asr, args.hf_model)}
     # state["gen"] is the generation counter: a worker only speaks for the UI while it is current,
     # so the output of one we already replaced cannot land in the captions or the transcript
-    state = {"worker": None, "gen": 0}
+    state = {"worker": None, "gen": 0, "frames": None}
     state_lock = threading.Lock()
-    stdin_lock = threading.Lock()
     events = queue.Queue()
     base_pythonpath = os.environ.get("PYTHONPATH", "")
 
@@ -611,39 +736,19 @@ def main():
         if args.debug:  # only the gated pane relabels itself; mic/system panes are their own channel
             events.put(("__level__", source, rms_db(floats), heard["source"] if gate else None))
         with state_lock:
-            worker = state["worker"]
-        if worker is None:  # between models, or the last one died -- drop the audio
+            frames = state["frames"]
+        if frames is None:  # between models, or the last one died -- drop the audio
             return
-        line = json.dumps({"type": "audio", "source": source, "sampleRate": rate,
-                           "pcmFloat32": base64.b64encode(floats.tobytes()).decode()})
-        with stdin_lock:
-            try:
-                worker.stdin.write(line + "\n")
-            except (OSError, ValueError):
-                pass  # worker gone; read_worker() reports it and the dropdown stays usable
+        # only an enqueue here: the writer thread blocks on the pipe, never the capture thread,
+        # and mic and sys no longer wait on each other's writes
+        if offer_frame(frames, (source, rate, floats)) and not frames.warned:
+            frames.warned = True
+            print(f"warning: ASR worker is {WRITE_QUEUE_FRAMES // 10} s behind; dropping the "
+                  "oldest audio to keep captions current", file=sys.stderr)
 
     # capture
-    import pyaudiowpatch as pyaudio
-    pa = pyaudio.PyAudio()
     stop = threading.Event()
-    threads = []
-    # ponytail: missing device = warn and keep going with what's left
-    if args.source in ("mic", "both", "auto"):
-        try:
-            mic = pa.get_device_info_by_index(pa.get_default_input_device_info()["index"])
-            threads.append(threading.Thread(target=capture_loop, args=(pa, mic, "mic", send, stop), daemon=True))
-        except (OSError, LookupError) as exc:
-            print(f"warning: no microphone available, skipping mic ({exc})", file=sys.stderr)
-    if args.source in ("system", "both", "auto"):
-        try:
-            loopback = pa.get_default_wasapi_loopback()
-            threads.append(threading.Thread(target=capture_loop, args=(pa, loopback, "sys", send, stop), daemon=True))
-        except (OSError, LookupError) as exc:
-            print(f"warning: no speaker loopback available, skipping system audio ({exc})", file=sys.stderr)
-    if not threads:
-        sys.exit("no audio devices available (mic and speaker loopback both missing)")
-    for t in threads:
-        t.start()
+    threading.Thread(target=capture, args=(args.source, send, stop), daemon=True).start()
 
     # transcripts, same layout as the Swift host (date resolved per line, so a run can cross midnight)
     os.makedirs(args.output_dir, exist_ok=True)
@@ -663,8 +768,10 @@ def main():
         tag = f"[{language}] " if language else ""
         with open(os.path.join(args.output_dir, f"{day}{suffix}.txt"), "a", encoding="utf-8") as f:
             f.write(f"[{datetime.datetime.now():%H:%M:%S}] {label}{tag}{text}\n")
+        if recorder:
+            recorder.note_transcript(os.path.join(args.output_dir, f"{day}{suffix}.txt"))
 
-    def read_worker(worker, gen, choice):
+    def read_worker(worker, gen, choice, frames):
         for line in worker.stdout:
             with state_lock:
                 if state["gen"] != gen:
@@ -701,15 +808,11 @@ def main():
         with state_lock:
             superseded = state["gen"] != gen
             if not superseded:
-                state["worker"] = None
+                state["worker"] = state["frames"] = None
         if not superseded:
             events.put(("__status__", f"{choice['menu']} stopped (exit {worker.returncode})"
                                       " — pick another model", RED, None))
-        with stdin_lock:
-            try:
-                worker.stdin.close()
-            except (OSError, ValueError):
-                pass
+        offer_frame(frames, None)  # the writer closes stdin once it gets here
 
     def start_worker(choice):
         try:
@@ -719,17 +822,23 @@ def main():
         except OSError as exc:
             events.put(("__status__", f"Could not start {choice['menu']}: {exc}", RED, None))
             return
+        frames = queue.Queue(maxsize=WRITE_QUEUE_FRAMES)
+        frames.warned = False
         with state_lock:
             state["gen"] += 1
-            gen, state["worker"] = state["gen"], worker
-        threading.Thread(target=read_worker, args=(worker, gen, choice), daemon=True).start()
+            gen, state["worker"], state["frames"] = state["gen"], worker, frames
+        threading.Thread(target=write_worker, args=(worker, frames), daemon=True).start()
+        threading.Thread(target=read_worker, args=(worker, gen, choice, frames), daemon=True).start()
 
     def stop_worker():
-        """Retire the running worker. Never holds stdin_lock, so a blocked write cannot stall it."""
+        """Retire the running worker. Never touches its stdin, so a blocked write cannot stall it."""
         spoken.clear()  # the next model opens its own lines; do not credit them to the old ones
         with state_lock:
             worker, state["worker"] = state["worker"], None
+            frames, state["frames"] = state["frames"], None
             state["gen"] += 1
+        if frames is not None:
+            offer_frame(frames, None)
         if worker is not None:
             try:
                 worker.terminate()
@@ -817,6 +926,30 @@ def self_test():
     block = np.zeros(4000, dtype=np.float32)
     counts = [len(resampler.process("mic", 44100, block)) for _ in range(4)]
     assert abs(sum(counts) - 4 * len(block) * AudioGate.TARGET_RATE / 44100) <= 1, counts
+
+    # worker feed: send() only enqueues; a full queue drops the oldest frame; the writer encodes,
+    # writes, and closes stdin when it reaches the None sentinel
+    frames = queue.Queue(maxsize=2)
+    assert not offer_frame(frames, ("auto", 16000, loud)) and not offer_frame(frames, ("x", 1, quiet))
+    assert offer_frame(frames, ("auto", 16000, quiet)) and frames.queue[0][0] == "x"
+    offer_frame(frames, None)
+
+    class FakeWorker:
+        class stdin:
+            lines, closed = [], False
+            write = lines.append
+
+            @classmethod
+            def close(cls):
+                cls.closed = True
+
+    write_worker(FakeWorker, frames)
+    sent = json.loads(FakeWorker.stdin.lines[0])
+    assert FakeWorker.stdin.closed and len(FakeWorker.stdin.lines) == 1, FakeWorker.stdin.lines
+    assert sent["source"] == "auto" and len(base64.b64decode(sent["pcmFloat32"])) == 1600 * 4
+
+    import audio_level  # the chunked workers' silence skip and pause flush
+    assert audio_level.self_check()
 
     # model dropdown: built-in backends first, then the HF ids, deduped and long names shortened
     assert split_models("a, b ,,c") == split_models(["a", " b", "", "c"]) == ["a", "b", "c"]

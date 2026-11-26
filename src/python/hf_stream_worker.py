@@ -34,6 +34,12 @@ if not os.environ.get("HF_HOME"):
     os.environ["HF_HOME"] = str(HF_CACHE)
     HF_CACHE.mkdir(parents=True, exist_ok=True)
 
+# ponytail: deliberately poisoned, do not "fix". transformers imports scikit-learn (and pandas
+# with it, ~1-2 s) only for assisted-generation confidence, which ASR never uses; a None entry
+# makes find_spec() report it missing, so every worker start and model hot-swap skips it.
+# Checked: qwen_asr and the librosa calls it makes import and run without it.
+sys.modules.setdefault("sklearn", None)
+
 import numpy as np
 
 SAMPLE_RATE = 16000
@@ -303,6 +309,14 @@ def parse_args():
     return parser.parse_args()
 
 
+def _admit_asr(model: str) -> None:
+    try:
+        from model_access.resources import require_local
+    except ImportError as exc:
+        raise RuntimeError("未安装 model_access，拒绝加载本地 ASR 模型") from exc
+    require_local(model, holder="livecaption-asr", backend="inprocess", purpose="asr")
+
+
 def main():
     args = parse_args()
 
@@ -318,6 +332,11 @@ def main():
               ' pip install -U "transformers>=5.13"', file=sys.stderr)
         return 1
 
+    try:
+        _admit_asr(args.hf_model)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     processor = AutoProcessor.from_pretrained(args.hf_model)
     # ponytail: the chunk geometry below only exists on cache-aware checkpoints. Refuse the rest
     # here rather than half-work: the offline path already handles them properly.

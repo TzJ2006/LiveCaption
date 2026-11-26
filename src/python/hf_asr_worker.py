@@ -27,13 +27,27 @@ if not os.environ.get("HF_HOME"):
     os.environ["HF_HOME"] = str(HF_CACHE)
     HF_CACHE.mkdir(parents=True, exist_ok=True)
 
+# ponytail: deliberately poisoned, do not "fix". transformers imports scikit-learn (and pandas
+# with it, ~1-2 s) only for assisted-generation confidence, which ASR never uses; a None entry
+# makes find_spec() report it missing, so every worker start and model hot-swap skips it.
+# Checked: qwen_asr and the librosa calls it makes import and run without it.
+sys.modules.setdefault("sklearn", None)
+
 import numpy as np
+
+from audio_level import SILENCE_DB, PauseTracker, is_silent
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--hf-model", required=True)
-    parser.add_argument("--chunk-seconds", type=float, default=3.0)
+    parser.add_argument("--chunk-seconds", type=float, default=3.0,
+                        help="longest clip; a pause cuts it earlier")
+    parser.add_argument("--pause-seconds", type=float, default=0.3,
+                        help="trailing quiet that ends a clip of >= 1 s early; 0 = fixed chunks only")
+    parser.add_argument("--silence-db", type=float, default=SILENCE_DB,
+                        help="clips with no 100 ms window this loud are skipped, not recognized; "
+                             "-100 recognizes everything")
     parser.add_argument("--device", default="auto",
                         help="auto picks cuda, then mps (Apple Silicon), then cpu; pass one to pin it")
     parser.add_argument("--context", default="",
@@ -63,6 +77,14 @@ def pick_device(preference):
     return "cpu"
 
 
+def _admit_asr(model: str) -> None:
+    try:
+        from model_access.resources import require_local
+    except ImportError as exc:
+        raise RuntimeError("未安装 model_access，拒绝加载本地 ASR 模型") from exc
+    require_local(model, holder="livecaption-asr", backend="inprocess", purpose="asr")
+
+
 def main():
     args = parse_args()
 
@@ -70,6 +92,11 @@ def main():
     print(f"ASR device: {device}" + (" (torch cannot see a GPU)" if device == "cpu" else ""),
           file=sys.stderr)
     print(f"HF cache: {os.environ['HF_HOME']}", file=sys.stderr)
+    try:
+        _admit_asr(args.hf_model)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if "streaming" in args.hf_model.lower():
         print(f"note: {args.hf_model} looks like a cache-aware streaming checkpoint. This worker is"
               f" the offline path -- it cuts the audio into {args.chunk_seconds}s blocks and throws"
@@ -121,6 +148,8 @@ def main():
     print(json.dumps({"status": "ready", "device": device}), flush=True)
     buffers = defaultdict(list)
     sample_rates = {}
+    trackers = {}
+    skipped = [0]
 
     def flush(source):
         """Recognize everything buffered for one source, as one self-contained clip.
@@ -133,6 +162,13 @@ def main():
             return
         chunk = np.concatenate(buffers[source])
         buffers[source].clear()
+        trackers[source].reset()
+        if is_silent(chunk, sample_rates[source], args.silence_db):
+            # ponytail: nobody talking -- no GPU/CPU burn, and no hallucinated words on silence
+            skipped[0] += 1
+            if skipped[0] == 1 or skipped[0] % 100 == 0:
+                print(f"skipped silent clip(s): {skipped[0]}", file=sys.stderr)
+            return
         try:
             result = asr({"array": chunk, "sampling_rate": sample_rates[source]})
             text = (result.get("text") or "").strip()
@@ -161,12 +197,15 @@ def main():
             continue
         buffers[source].append(audio)
         sample_rates[source] = sample_rate
-
-        total = sum(chunk.size for chunk in buffers[source])
-        if total / sample_rate >= args.chunk_seconds:
+        tracker = trackers.get(source)
+        if tracker is None:
+            tracker = trackers[source] = PauseTracker(args.chunk_seconds,
+                                                      pause_seconds=args.pause_seconds,
+                                                      threshold=args.silence_db)
+        if tracker.add(audio, sample_rate):
             flush(source)
 
-    for source in list(buffers):  # stdin closed: whatever is left is still speech
+    for source in list(buffers):  # stdin closed: flush the tail (flush() still skips it if silent)
         flush(source)
     return 0
 

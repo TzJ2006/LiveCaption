@@ -12,8 +12,8 @@ import threading
 import uuid
 from pathlib import Path
 
-from modules.caption.asr_worker import OfflineModelError, streaming_layout
-from modules.caption.capture import AudioGate, offer, start_capture
+from livecaption_web.asr_worker import OfflineModelError, streaming_layout
+from livecaption_web.capture import AudioGate, offer, start_capture
 
 
 class CaptionService:
@@ -27,7 +27,8 @@ class CaptionService:
         self.lock = threading.Lock()
         self._lifecycle = threading.RLock()
         self.subscribers: list[queue.Queue] = []
-        self.audio: queue.Queue = queue.Queue(maxsize=8)
+        # ~5 s of 100 ms frames, so a sherpa decode burst or GIL hiccup in asr-in drops nothing
+        self.audio: queue.Queue = queue.Queue(maxsize=50)
         self.stats = {"length": 0, "max": 0, "dropped": 0}
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -229,7 +230,7 @@ class CaptionService:
         command = [
             sys.executable,
             "-m",
-            "modules.caption.asr_worker",
+            "livecaption_web.asr_worker",
             "--model-dir",
             self.ctx.config.caption_model_dir,
             "--num-threads",
@@ -335,6 +336,9 @@ class CaptionService:
         self._enqueue_session_summary(session_id)
 
     def _enqueue_session_summary(self, session_id: str) -> None:
+        completed = self.ctx.calls.get('caption_session_completed')
+        if session_id and completed is not None and completed(session_id):
+            return
         if not session_id or "enqueue_summary" not in self.ctx.calls:
             return
         try:
